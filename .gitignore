@@ -1,0 +1,16 @@
+# build output
+build/
+app/build/
+.gradle/
+.kotlin/
+dist/
+*.apk
+
+# local / personal files (never commit)
+local.properties
+keystore.properties
+*.jks
+*.keystore
+.idea/
+.unslop-anything/
+*.log
