@@ -11,11 +11,32 @@ Get **`HusnexaNetControl.apk`** from the [latest release](../../releases/latest)
 "install unknown apps" for the app you opened it from (Android asks once). Android 8.0 or newer.
 The file is signed with the maintainer's own key (certificate name `M.Husnan`), not by Google Play.
 
-**Download by QR code:** open *Settings → Share the app → Show QR code* on a phone that already has the app. Another
-phone that scans it with its camera downloads the latest version.
+### Download by QR code
+
+Point the phone's camera at this code. It always opens the newest `HusnexaNetControl.apk`.
+
+<p align="center"><img src="docs/qr-download.png" alt="QR code for the latest HusnexaNetControl.apk" width="220"></p>
+
+Already have the app? Open *Settings → Share the app → Show QR code* and let another phone scan it, or use *Share link*.
 
 Direct link to the newest file:
 `https://github.com/Husnexa/Husnexa-Net-Control-Android/releases/latest/download/HusnexaNetControl.apk`
+
+## Screenshots
+
+*(All device names, MACs and the modem address in the screenshots are made-up demo data from a test modem on an emulator.)*
+
+| Router: Devices | Wi-Fi | Speed test |
+|---|---|---|
+| <img src="docs/screenshots/router-devices.png" width="240"> | <img src="docs/screenshots/router-wifi.png" width="240"> | <img src="docs/screenshots/router-speedtest.png" width="240"> |
+
+| Parental control | Modem | Settings |
+|---|---|---|
+| <img src="docs/screenshots/router-parental.png" width="240"> | <img src="docs/screenshots/router-modem.png" width="240"> | <img src="docs/screenshots/settings.png" width="240"> |
+
+| Share by QR code |
+|---|
+| <img src="docs/screenshots/share-qr.png" width="240"> |
 
 ## Features
 
