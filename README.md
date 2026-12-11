@@ -80,6 +80,10 @@ to `gradlew.bat`. That file and the keystore are git-ignored and must never be c
 2. Build, test on a phone, then create a GitHub Release whose tag is `v` + that number (`v1.2.0`) and attach the apk
    named exactly `HusnexaNetControl.apk`. Installed copies offer the update by themselves.
 
+## Support
+
+Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Net-Control-Android/issues).
+
 ## License
 
 [MIT](LICENSE) © M.Husnan
