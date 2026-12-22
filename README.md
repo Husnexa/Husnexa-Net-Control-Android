@@ -5,6 +5,8 @@ Kotlin and Jetpack Compose. Crafted by M.Husnan.
 
 The Windows version is a separate project: [Husnexa-Net-Control](https://github.com/Husnexa/Husnexa-Net-Control).
 
+<p align="center"><img src="docs/screenshots/demo.gif" alt="Net Control for Android demo" width="320"></p>
+
 ## Download
 
 Get **`HusnexaNetControl.apk`** from the [latest release](../../releases/latest), open it on the phone and allow
