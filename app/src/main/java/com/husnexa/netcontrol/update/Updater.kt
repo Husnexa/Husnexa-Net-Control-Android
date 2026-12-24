@@ -2,6 +2,7 @@ package com.husnexa.netcontrol.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -9,6 +10,7 @@ import com.husnexa.netcontrol.BuildConfig
 import com.husnexa.netcontrol.net.Http
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -46,7 +48,7 @@ object Updater {
     fun check(current: String, apiUrl: String = API_URL, hosts: Set<String> = HOSTS): Info? {
         require(URL(apiUrl).host in hosts) { "Untrusted update address" }
         val r = Http.request(apiUrl, headers = mapOf("User-Agent" to "HusnexaNetControl-updater", "Accept" to "application/vnd.github+json"), timeoutMs = 8000)
-        if (r.code != 200) throw java.io.IOException("GitHub answered ${r.code}")
+        if (r.code != 200) throw IOException("GitHub answered ${r.code}")
         val o = JSONObject(r.body)
         val tag = o.optString("tag_name")
         if (tag.isEmpty() || !isNewer(tag, current)) return null
@@ -67,19 +69,48 @@ object Updater {
         return null // a newer tag without our APK attached: nothing to install yet
     }
 
-    /** Blocking. Downloads and verifies; the file is deleted if anything does not match. */
-    fun download(context: Context, info: Info, hosts: Set<String> = HOSTS, onProgress: (Int) -> Unit): File {
-        require(URL(info.url).host in hosts && (info.url.startsWith("https://") || BuildConfig.UPDATE_ALLOW_HTTP)) { "Untrusted download address" }
-        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val dest = File(dir, ASSET)
-        val conn = URL(info.url).openConnection() as HttpURLConnection
-        try {
+    private fun checkAddress(url: URL, hosts: Set<String>) =
+        require(url.host in hosts && (url.protocol == "https" || BuildConfig.UPDATE_ALLOW_HTTP)) { "Untrusted download address (${url.host})" }
+
+    /** Follows redirects one by one, so every address is checked before anything is asked from it. */
+    internal fun open(start: String, hosts: Set<String>, allowed: (URL) -> Unit = { checkAddress(it, hosts) }): HttpURLConnection {
+        var url = URL(start)
+        repeat(6) {
+            allowed(url)
+            val conn = url.openConnection() as HttpURLConnection
             conn.connectTimeout = 15000
             conn.readTimeout = 30000
-            conn.instanceFollowRedirects = true
-            conn.connect()
-            if (conn.url.host !in hosts) throw java.io.IOException("Download was redirected to an untrusted address")
-            if (conn.responseCode != 200) throw java.io.IOException("Download failed (${conn.responseCode})")
+            conn.instanceFollowRedirects = false
+            val code = conn.responseCode
+            if (code !in setOf(301, 302, 303, 307, 308)) return conn
+            val next = conn.getHeaderField("Location")
+            conn.disconnect()
+            url = URL(url, next ?: throw IOException("Download failed (redirect without an address)"))
+        }
+        throw IOException("Download failed (too many redirects)")
+    }
+
+    private fun sha256(file: File): String {
+        val sha = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) { val n = input.read(buf); if (n < 0) break; sha.update(buf, 0, n) }
+        }
+        return sha.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Blocking. Downloads and verifies; the file is deleted if anything does not match. A file that was already verified is reused. */
+    fun download(context: Context, info: Info, hosts: Set<String> = HOSTS, onProgress: (Int) -> Unit): File {
+        checkAddress(URL(info.url), hosts)
+        if (info.sha256.isEmpty()) throw IOException("This release has no checksum, so it cannot be verified")
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val verified = File(dir, ASSET)
+        if (verified.exists() && sha256(verified) == info.sha256) return verified
+        verified.delete()
+        val dest = File(dir, "$ASSET.part")
+        val conn = open(info.url, hosts)
+        try {
+            if (conn.responseCode != 200) throw IOException("Download failed (${conn.responseCode})")
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: info.size
             val sha = MessageDigest.getInstance("SHA-256")
             var done = 0L
@@ -100,10 +131,11 @@ object Updater {
                     }
                 }
             }
-            if (info.size > 0 && done != info.size) throw java.io.IOException("Download is incomplete ($done of ${info.size} bytes).")
+            if (info.size > 0 && done != info.size) throw IOException("Download is incomplete ($done of ${info.size} bytes).")
             val hex = sha.digest().joinToString("") { "%02x".format(it) }
-            if (info.sha256.isNotEmpty() && hex != info.sha256) throw java.io.IOException("Download is corrupt: its checksum does not match the release.")
-            return dest
+            if (hex != info.sha256) throw IOException("Download is corrupt: its checksum does not match the release.")
+            if (!dest.renameTo(verified)) throw IOException("The downloaded file could not be saved.")
+            return verified
         } catch (e: Exception) {
             dest.delete()
             throw e
@@ -112,21 +144,40 @@ object Updater {
         }
     }
 
-    /** False when the user still has to allow "install unknown apps" for this app; the settings screen is opened. */
-    fun install(context: Context, apk: File): Boolean {
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            context.startActivity(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-            return false
+    /** Throws unless the file is this very app, signed with the same key, and not older. */
+    @Suppress("DEPRECATION")
+    fun verifyIsThisApp(context: Context, apk: File) {
+        val pm = context.packageManager
+        val new = pm.getPackageArchiveInfo(apk.path, PackageManager.GET_SIGNATURES) ?: throw IOException("The downloaded file is not an Android app.")
+        val mine = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        val a = new.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+        val b = mine.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+        val problem = when {
+            new.packageName != context.packageName -> "The downloaded file is a different app."
+            a.isEmpty() || a != b -> "The downloaded file is not signed by the maker of this app."
+            new.versionCode < mine.versionCode -> "The downloaded file is an older version."
+            else -> return
         }
+        apk.delete()
+        throw IOException(problem)
+    }
+
+    /** False when the user still has to allow "install unknown apps" for this app; the settings screen is opened. */
+    fun ensureInstallAllowed(context: Context): Boolean {
+        if (context.packageManager.canRequestPackageInstalls()) return true
+        context.startActivity(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        return false
+    }
+
+    fun install(context: Context, apk: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", apk)
         context.startActivity(
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-        return true
     }
 }

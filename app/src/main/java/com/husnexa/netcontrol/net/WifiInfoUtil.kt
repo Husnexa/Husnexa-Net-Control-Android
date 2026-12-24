@@ -16,6 +16,8 @@ data class WifiState(
     val gatewayIp: String,
     val linkSpeedMbps: Int,
     val rssi: Int,
+    /** Wi-Fi is what the phone uses by default (not mobile data, not a VPN). */
+    val isDefault: Boolean = false,
 ) {
     val connected: Boolean get() = network != null && localIp.isNotEmpty()
 }
@@ -25,7 +27,10 @@ object WifiInfoUtil {
     fun current(context: Context): WifiState {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val wifi: Network? = cm.allNetworks.firstOrNull { n ->
-            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            // a VPN over Wi-Fi reports the Wi-Fi transport too: the modem is not behind it
+            cm.getNetworkCapabilities(n)?.let {
+                it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } == true
         }
         if (wifi == null) return WifiState(null, "", 24, "", 0, 0)
         val lp: LinkProperties? = cm.getLinkProperties(wifi)
@@ -42,6 +47,6 @@ object WifiInfoUtil {
             rssi = info?.rssi ?: 0
         } catch (_: Exception) {
         }
-        return WifiState(wifi, ip, prefix, gw, speed, rssi)
+        return WifiState(wifi, ip, prefix, gw, speed, rssi, cm.activeNetwork == wifi)
     }
 }

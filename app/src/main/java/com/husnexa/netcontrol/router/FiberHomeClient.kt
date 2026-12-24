@@ -2,6 +2,7 @@ package com.husnexa.netcontrol.router
 
 import android.net.Network
 import com.husnexa.netcontrol.net.Http
+import com.husnexa.netcontrol.net.NotSentException
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -16,7 +17,13 @@ class SessionLostException(message: String) : IOException(message)
  * Block = Wi-Fi black list + LAN MAC filter + an 8 Kbps throttle (the lists alone do not stop 2.4 GHz clients).
  * Every call is blocking: run it off the main thread.
  */
-class FiberHomeClient(baseUrl: String, private val network: Network?) {
+class FiberHomeClient(
+    baseUrl: String,
+    /** Limits a device had before it was blocked (MAC -> down, up), put back when it is unblocked. The caller may save it. */
+    val limitsBeforeBlock: MutableMap<String, Pair<Int, Int>> = mutableMapOf(),
+    /** Asked for every request: the Wi-Fi object of the login is dead after a reconnect. */
+    private val network: () -> Network?,
+) {
 
     val baseUrl: String = baseUrl.trim().trimEnd('/')
     private var uuid = "qwertyuiopasdfghjklzxcvbnm"
@@ -35,21 +42,34 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
     }
 
     private fun postJson(payload: JSONObject, sign: Boolean = true): JSONObject {
-        val body = payload.toString()
+        val body = ModemJson.write(payload)
         val headers = linkedMapOf(
             "Content-Type" to "application/json",
             "Accept" to "application/json, text/plain, */*",
         )
         if (sign) headers["X-XSRF-TOKEN"] = hmacHex(uuid.toByteArray(), body.toByteArray())
         if (cookies.isNotEmpty()) headers["Cookie"] = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-        val resp = Http.request("$baseUrl/cgi-bin/JSONAPI", "POST", headers, body, 6000, network)
+        val resp = Http.request("$baseUrl/cgi-bin/JSONAPI", "POST", headers, body, 6000, network())
         resp.setCookies.forEach { c ->
             val pair = c.substringBefore(';')
             val name = pair.substringBefore('=').trim()
             if (name.isNotEmpty()) cookies[name] = pair.substringAfter('=', "").trim()
         }
-        if (resp.code >= 400) return JSONObject().put("ret", -1).put("_http", resp.code) // 403 = not allowed on this firmware
+        if (resp.code >= 400) {
+            // 403 = this command is not allowed on this firmware, or our login is gone. The device list tells which.
+            val name = payload.optString("cmdType")
+            if (loggedIn && resp.code in setOf(401, 403) && name != "SET_WEB_LOGOUT" && (name == "GET_DEVICES_TOPO" || sessionGone())) {
+                throw SessionLostException("The modem ended our login (http=${resp.code})")
+            }
+            return JSONObject().put("ret", -1).put("_http", resp.code)
+        }
         return parseBody(resp.body)
+    }
+
+    private fun sessionGone(): Boolean = try {
+        cmd("GET_DEVICES_TOPO").let { !it.isOk() && it.optJSONArray("lanDeviceLists") == null }
+    } catch (_: SessionLostException) {
+        true
     }
 
     private fun cmd(name: String, vararg extra: Pair<String, Any?>, key: String = "cmdType", sign: Boolean = true): JSONObject {
@@ -93,14 +113,16 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         }
     }
 
-    /** Frees the modem's single login session (same command the web page sends). */
-    fun logout() {
-        if (!loggedIn) return
-        try {
+    /** Frees the modem's single login session (same command the web page sends). False when the modem was not reached. */
+    fun logout(): Boolean {
+        if (!loggedIn) return true
+        return try {
             cmd("SET_WEB_LOGOUT")
+            loggedIn = false
+            true
         } catch (_: Exception) {
+            false
         }
-        loggedIn = false
     }
 
     // ---- reads ----
@@ -156,8 +178,7 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         val seen = HashSet<String>()
         rawList?.forEachObject { item ->
             val mac = item.optString("MACAddress", "").uppercase()
-            if (mac.isEmpty()) return@forEachObject
-            seen += mac
+            if (mac.isEmpty() || !seen.add(mac)) return@forEachObject // the list is keyed by MAC: a repeated one would crash it
             val devName = item.optString("DevName", "").trim()
             val hostName = item.optString("HostName", "").trim()
             val name = if (devName.isNotEmpty() && !devName.equals("unknown", true)) devName
@@ -191,33 +212,60 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
 
     fun blockMac(mac: String): ActionResult {
         val m = mac.uppercase().trim()
-        val l = blockWlan(m)
-        val w = blockWired(m)
-        val t = try {
+        val l = step { blockWlan(m) }
+        val w = step { blockWired(m) }
+        val t = step {
+            rememberLimit(m)
             setSpeedLimitMac(m, BLOCK_KBPS, BLOCK_KBPS)
-        } catch (e: Exception) {
-            ActionResult(false, "${e.javaClass.simpleName}: ${e.message}")
         }
+        val all = l.ok && w.ok && t.ok
         return if (l.ok || w.ok || t.ok) {
             ActionResult(
                 true,
-                "Blocked $m  [Wi-Fi list: ${if (l.ok) "OK" else "failed"}, LAN filter: ${if (w.ok) "OK" else "failed"}, " +
+                (if (all) "Blocked $m" else "Only partly blocked $m: it may still have internet") + "  [Wi-Fi list: ${if (l.ok) "OK" else "failed"}, LAN filter: ${if (w.ok) "OK" else "failed"}, " +
                     "throttle $BLOCK_KBPS Kbps: ${if (t.ok) "OK" else "failed (${t.message})"}]",
+                partial = !all,
             )
         } else ActionResult(false, "${l.message} | ${w.message} | ${t.message}")
     }
 
+    /** One of several steps: a dropped connection fails this step only, so the result tells what was really done. */
+    private fun step(work: () -> ActionResult): ActionResult = try {
+        work()
+    } catch (e: SessionLostException) {
+        throw e
+    } catch (e: Exception) {
+        ActionResult(false, "${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    private fun rememberLimit(mac: String) {
+        val rl = getRatelimit()
+        if (!rl.isOk()) return
+        val low = mac.lowercase()
+        val down = parseRateMap(rl.optString("MacLimitDown", ""))[low] ?: 0
+        val up = parseRateMap(rl.optString("MacLimitUp", ""))[low] ?: 0
+        if (down == BLOCK_KBPS || up == BLOCK_KBPS) return // already our own throttle
+        if (down > 0 || up > 0) limitsBeforeBlock[mac] = down to up else limitsBeforeBlock.remove(mac)
+    }
+
     fun unblockMac(mac: String): ActionResult {
         val m = mac.uppercase().trim()
-        val l = unblockWlan(m)
-        val w = unblockWired(m)
+        val l = step { unblockWlan(m) }
+        val w = step { unblockWired(m) }
         var tOk = true
         try { // remove the block throttle, but keep a speed limit the user set on purpose
             val rl = getRatelimit()
+            if (!rl.isOk()) throw IOException("speed-limit table unreadable")
             val low = m.lowercase()
             val down = parseRateMap(rl.optString("MacLimitDown", ""))[low]
             val up = parseRateMap(rl.optString("MacLimitUp", ""))[low]
-            if (down == BLOCK_KBPS || up == BLOCK_KBPS) tOk = setSpeedLimitMac(m, 0, 0).ok
+            if (down == BLOCK_KBPS || up == BLOCK_KBPS) {
+                val (oldDown, oldUp) = limitsBeforeBlock[m] ?: (0 to 0)
+                tOk = setSpeedLimitMac(m, oldDown, oldUp).ok
+            }
+            if (tOk) limitsBeforeBlock.remove(m)
+        } catch (e: SessionLostException) {
+            throw e
         } catch (_: Exception) {
             tOk = false
         }
@@ -226,19 +274,22 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
     }
 
     private fun blockWlan(mac: String): ActionResult {
-        var wf = getWlanFilter()
+        val wf = getWlanFilter()
         if (!wf.isOk()) return ActionResult(false, "Wi-Fi list unreadable (ret=${wf.opt("ret")}, http=${wf.opt("_http")})")
         val enabled = wf.opt("MACFEnable").let { it != null && it != JSONObject.NULL && it.truthy() }
         if (wf.optInt("macFiterMode", 1) == 2 && enabled) {
             return ActionResult(false, "Wi-Fi MAC list is in Whitelist mode; switch to Blacklist in the modem first")
         }
         if (mac in wlanBlockedSet(wf)) return ActionResult(true, "already in Wi-Fi block list")
+        // Black list mode first, then the switch: a stored white list switched on would drop every Wi-Fi device, this phone too.
+        if (wf.optInt("macFiterMode", 0) != 1) {
+            val r = cmd("SET_MAP_MAC_FILTER_MODE", "macFiterMode" to 1)
+            if (!r.isOk()) return ActionResult(false, "Could not set the Wi-Fi MAC list to Blacklist (ret=${r.opt("ret")})")
+        }
         if (!enabled) {
             val r = cmd("SET_MAP_MAC_FILTER_ENABLE", "MACFEnable" to true)
             if (!r.isOk()) return ActionResult(false, "Could not enable Wi-Fi MAC list (ret=${r.opt("ret")})")
-            wf = getWlanFilter()
         }
-        if (wf.optInt("macFiterMode", 0) != 1) cmd("SET_MAP_MAC_FILTER_MODE", "macFiterMode" to 1)
         val res = cmd("ADD_MAP_MAC_FILTER", "MAC" to mac, "macFiterMode" to 1)
         return if (mac in wlanBlockedSet(getWlanFilter())) ActionResult(true, "added to Wi-Fi block list")
         else ActionResult(false, "Wi-Fi list did not save $mac (ret=${res.opt("ret")})")
@@ -247,6 +298,7 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
     private fun unblockWlan(mac: String): ActionResult {
         val wf = getWlanFilter()
         if (!wf.isOk()) return ActionResult(false, "Wi-Fi list unreadable (ret=${wf.opt("ret")}, http=${wf.opt("_http")})")
+        if (wf.optInt("macFiterMode", 1) == 2) return ActionResult(true, "Wi-Fi list is a Whitelist, left alone") // removing it would lock the device out
         var idx: Any? = null
         wf.optJSONArray("mapmacLists")?.forEachObject { if (idx == null && it.macOf() == mac) idx = it.opt("index") }
         if (idx == null) return ActionResult(true, "not in Wi-Fi list")
@@ -281,6 +333,7 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         val mf = getMacFilter()
         if (!mf.isOk()) return ActionResult(false, "Could not read MAC filter settings (ret=${mf.opt("ret")}, http=${mf.opt("_http")}).")
         val mode = mf.optInt("macFiterMode", 2)
+        if (mode == 1) return ActionResult(true, "LAN filter is a Whitelist, left alone")
         var index: Any? = null
         mf.optJSONArray("macBlackLists")?.forEachObject { if (index == null && it.macOf() == mac) index = it.opt("index") }
         if (index == null) return ActionResult(true, "$mac is already unblocked.")
@@ -356,6 +409,17 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         return p
     }
 
+    /** Reads that come before a change: when they fail, the change itself was never sent. */
+    private fun <T> beforeSending(read: () -> T): T = try {
+        read()
+    } catch (e: SessionLostException) {
+        throw e
+    } catch (e: NotSentException) {
+        throw e
+    } catch (e: IOException) {
+        throw NotSentException(e.message ?: e.javaClass.simpleName, e)
+    }
+
     private fun readWlan(index: String): JSONObject? {
         val r = cmd("GET_WLAN", "ssidIndex" to index)
         return if (r.isOk() && r.optString("SSID", "").isNotEmpty()) r else null
@@ -380,7 +444,7 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
     fun setWifiName(index: String, name: String): ActionResult {
         val bytes = name.toByteArray(Charsets.UTF_8).size
         if (bytes < 1 || bytes > 32) return ActionResult(false, "A Wi-Fi name must be 1 to 32 bytes long.")
-        val w = readWlan(index) ?: return ActionResult(false, "Could not read this Wi-Fi from the modem.")
+        val w = beforeSending { readWlan(index) } ?: return ActionResult(false, "Could not read this Wi-Fi from the modem.")
         val r = cmd(
             "SET_WLAN",
             "ssidIndex" to index, "Enable" to w.opt("Enable"), "noHiddenSSID" to w.opt("noHiddenSSID"),
@@ -395,8 +459,8 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         val bytes = password.toByteArray(Charsets.UTF_8).size
         if (bytes < 8 || bytes > 63) return ActionResult(false, "A Wi-Fi password must be 8 to 63 characters.")
         if (password.any { it.code !in 0x20..0x7e }) return ActionResult(false, "Use only English letters, digits and common symbols in the Wi-Fi password.")
-        val key = phrase() ?: return ActionResult(false, "The modem did not give the key needed to change the password.")
-        val w = readWlan(index) ?: return ActionResult(false, "Could not read this Wi-Fi from the modem.")
+        val key = beforeSending { phrase() } ?: return ActionResult(false, "The modem did not give the key needed to change the password.")
+        val w = beforeSending { readWlan(index) } ?: return ActionResult(false, "Could not read this Wi-Fi from the modem.")
         val mode = authModeOf(w)
         if (mode == "None" || mode == "Basic" || mode.isEmpty()) {
             return ActionResult(false, "This Wi-Fi is open or uses old WEP security; change that in the modem's own page.")
@@ -428,14 +492,19 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
         if (!newPassword.any { it.isDigit() } || !newPassword.any { it.isLetter() } || newPassword.all { it.isLetterOrDigit() }) {
             return ActionResult(false, "The modem needs a letter, a digit and a symbol (like @ or #) in the new password.")
         }
-        val key = phrase() ?: return ActionResult(false, "The modem did not give the key needed to change the password.")
-        val r = cmd(
-            "SET_WEB_ACCOUNT_PASSWORD",
-            "accountType" to 0, "newName" to "",
-            "oldPassword" to ModemCrypto.encrypt(oldPassword, key), "newPassword" to ModemCrypto.encrypt(newPassword, key),
-        )
+        val key = beforeSending { phrase() } ?: return ActionResult(false, "The modem did not give the key needed to change the password.")
+        val r = try {
+            cmd(
+                "SET_WEB_ACCOUNT_PASSWORD",
+                "accountType" to 0, "newName" to "",
+                "oldPassword" to ModemCrypto.encrypt(oldPassword, key), "newPassword" to ModemCrypto.encrypt(newPassword, key),
+            )
+        } catch (e: IOException) {
+            if (e is NotSentException || e is SessionLostException) throw e
+            return ActionResult(false, "The modem did not answer, so the password may or may not have changed. Log out, then try the new password first and the old one after it.")
+        }
         return when {
-            r.isOk() -> { loggedIn = false; ActionResult(true, "Modem password changed. Log in again with the new password.") }
+            r.isOk() -> { logout(); loggedIn = false; ActionResult(true, "Modem password changed. Log in again with the new password.") }
             (r.opt("ret") as? Number)?.toInt() == -2 -> ActionResult(false, "The current password is not correct.")
             else -> ActionResult(false, "The modem refused the change (ret=${r.opt("ret")} ${r.optString("errorMsg", "")}).".replace(" )", ")"))
         }
@@ -443,10 +512,14 @@ class FiberHomeClient(baseUrl: String, private val network: Network?) {
 
     // ---- restart + Wi-Fi radio switch ----
 
-    /** The modem drops the connection while it restarts, so a dropped answer counts as "started". */
+    /** The modem drops the connection while it restarts, so no answer AFTER sending counts as "started". Not sent = failed. */
     fun reboot(): ActionResult {
         val r = try {
             cmd("reboot")
+        } catch (e: SessionLostException) {
+            throw e
+        } catch (e: NotSentException) {
+            return ActionResult(false, "The modem could not be reached, so it was not restarted: ${e.message}")
         } catch (_: IOException) {
             JSONObject().put("ret", 0)
         }

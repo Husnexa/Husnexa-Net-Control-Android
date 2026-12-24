@@ -1,8 +1,12 @@
 package com.husnexa.netcontrol.net
 
 import android.net.Network
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+
+/** The request never left the phone (no route, no connection): the other side did not see it. */
+class NotSentException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /** Tiny HTTP helper. When a [Network] is given the request is sent over exactly that network (the Wi-Fi). */
 object Http {
@@ -24,8 +28,13 @@ object Http {
             conn.requestMethod = method
             conn.instanceFollowRedirects = true
             headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (body != null) conn.doOutput = true
+            try {
+                conn.connect()
+            } catch (e: IOException) {
+                throw NotSentException(e.message ?: e.javaClass.simpleName, e)
+            }
             if (body != null) {
-                conn.doOutput = true
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode

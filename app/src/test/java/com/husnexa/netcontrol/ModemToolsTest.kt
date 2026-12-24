@@ -17,7 +17,7 @@ class ModemToolsTest {
 
     @Before fun setUp() {
         modem = FakeModem()
-        client = FiberHomeClient(modem.url, null)
+        client = FiberHomeClient(modem.url) { null }
         assertTrue(client.login("admin", "test1234").ok)
     }
 
@@ -100,7 +100,7 @@ class ModemToolsTest {
         assertTrue(r.message, r.ok)
         assertEquals("NewPass#2026", modem.password)
         assertFalse(client.loggedIn)
-        val again = FiberHomeClient(modem.url, null)
+        val again = FiberHomeClient(modem.url) { null }
         assertTrue(again.login("admin", "NewPass#2026").ok)
     }
 

@@ -27,6 +27,10 @@ class FakeModem(var password: String = "test1234") {
     var loginErrCode: Int? = null // force a login failure with this errCode
     var loginWait = 0
     var rejectedRequests = 0
+    val commands = java.util.Collections.synchronizedList(mutableListOf<String>())
+    val bodies = java.util.Collections.synchronizedList(mutableListOf<String>())
+    var rateUnreadable = false
+    var extraDevices = listOf<JSONObject>()
 
     var macEnabled = false
     var macMode = 2
@@ -46,12 +50,13 @@ class FakeModem(var password: String = "test1234") {
         dev("Desktop-PC", "", "AA:BB:CC:00:00:04", "192.168.100.14", "ethernet"),
     )
 
-    private fun dev(name: String, host: String, mac: String, ip: String, access: String) =
+    fun dev(name: String, host: String, mac: String, ip: String, access: String) =
         JSONObject().put("DevName", name).put("HostName", host).put("MACAddress", mac).put("IPAddress", ip).put("AccessType", access)
 
     private val server = MiniHttpServer { _, headers, raw ->
         val req = JSONObject(String(raw))
         val cmd = req.optString("cmdType", req.optString("CmdType"))
+        commands += cmd; bodies += String(raw)
         val res: JSONObject? = if (cmd != "SET_WEB_LOGIN") {
             val want = hmac(uuid.toByteArray(), raw)
             if (headers["x-xsrf-token"] != want || !logged) null else handle(cmd, req)
@@ -143,7 +148,7 @@ class FakeModem(var password: String = "test1234") {
             ok.put("speedvalue", if (up) "20.50" else "91.25").put("progress", if (done) 5 else 2)
                 .put("speedaverage", if (done) (if (up) "19.80" else "90.10") else "")
         }
-        "GET_DEVICES_TOPO" -> ok.put("lanDeviceLists", JSONArray(devices))
+        "GET_DEVICES_TOPO" -> ok.put("lanDeviceLists", JSONArray(devices + extraDevices))
         "GET_MAC_FILTER" -> ok.put("MACFEnable", macEnabled).put("macFiterMode", macMode).put("macBlackLists", list(macList))
         "SET_MAC_FILTER_ENABLE" -> { macEnabled = r.optBoolean("MACFEnable"); ok }
         "SET_MAC_FILTER_MODE" -> { macMode = r.optInt("macFiterMode"); ok }
@@ -154,7 +159,7 @@ class FakeModem(var password: String = "test1234") {
         "SET_MAP_MAC_FILTER_MODE" -> { wlanMode = r.optInt("macFiterMode"); ok }
         "ADD_MAP_MAC_FILTER" -> { wlanList += r.getString("MAC"); ok }
         "DEL_MAP_MAC_FILTER" -> { wlanList.removeAt(r.getInt("index")); ok }
-        "GET_RATELMIT" -> ok.put("Enable", rlEnabled).put("ModeDown", modeDown).put("ModeUp", modeUp)
+        "GET_RATELMIT" -> if (rateUnreadable) JSONObject().put("ret", -1) else ok.put("Enable", rlEnabled).put("ModeDown", modeDown).put("ModeUp", modeUp)
             .put("MacLimitDown", rate(down)).put("MacLimitUp", rate(up))
         "SET_RATELIMIT_ENABLE" -> { rlEnabled = r.optBoolean("Enable"); ok }
         "SET_RATELIMIT_TYPE" -> { if (r.getInt("ratelimitDirection") == 2) { modeDown = r.getInt("Mode"); down = LinkedHashMap() } else { modeUp = r.getInt("Mode"); up = LinkedHashMap() }; ok }

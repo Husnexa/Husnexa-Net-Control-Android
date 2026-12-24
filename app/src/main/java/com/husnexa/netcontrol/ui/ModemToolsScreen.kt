@@ -1,6 +1,8 @@
 package com.husnexa.netcontrol.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -80,6 +82,7 @@ fun LazyListScope.wifiSection(vm: MainViewModel, onAskName: (WifiNetwork) -> Uni
 private fun WifiCard(net: WifiNetwork, busy: Boolean, onAskName: (WifiNetwork) -> Unit, onAskPassword: (WifiNetwork) -> Unit, onRadio: (WifiNetwork, Boolean) -> Unit) {
     val a = LocalAppColors.current
     var show by remember(net.index) { mutableStateOf(false) }
+    SecureWhile(show)
     AppCard {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -129,7 +132,7 @@ fun WifiNameDialog(net: WifiNetwork, onApply: (String) -> Unit, onDismiss: () ->
         onDismissRequest = onDismiss,
         title = { Text("Wi-Fi name (${net.band})") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Every device on this Wi-Fi disconnects for a moment and has to join the new name again.")
                 OutlinedTextField(
                     value = text, onValueChange = { text = it }, singleLine = true, label = { Text("New name") },
@@ -160,9 +163,10 @@ fun WifiPasswordDialog(net: WifiNetwork, onApply: (String) -> Unit, onDismiss: (
     val valid = pw.isNotEmpty() && error == null && pw == again
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialog(show),
         title = { Text("Wi-Fi password (${net.band})") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "${net.ssid}: every device, this phone included, is disconnected and must join again with the new password.",
                 )
@@ -300,9 +304,10 @@ fun ModemPasswordDialog(onApply: (old: String, new: String) -> Unit, onDismiss: 
     val hide: VisualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation()
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialog(show),
         title = { Text("Change modem password") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("After the change the modem logs you out. Write the new password down first: you need it to log in again.")
                 OutlinedTextField(
                     value = old, onValueChange = { old = it }, singleLine = true, label = { Text("Current password") },

@@ -8,9 +8,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.husnexa.netcontrol.data.DeviceConfig
+import com.husnexa.netcontrol.data.SavedPassword
 import com.husnexa.netcontrol.data.Store
 import com.husnexa.netcontrol.net.AppUsage
 import com.husnexa.netcontrol.net.AppUsageRow
+import com.husnexa.netcontrol.net.NotSentException
 import com.husnexa.netcontrol.net.Ping
 import com.husnexa.netcontrol.net.ScanDevice
 import com.husnexa.netcontrol.net.Scanner
@@ -18,6 +20,7 @@ import com.husnexa.netcontrol.net.UsageRange
 import com.husnexa.netcontrol.net.WifiInfoUtil
 import com.husnexa.netcontrol.net.WifiState
 import com.husnexa.netcontrol.router.ActionResult
+import com.husnexa.netcontrol.router.DeviceMacs
 import com.husnexa.netcontrol.router.FiberHomeClient
 import com.husnexa.netcontrol.router.Parental
 import com.husnexa.netcontrol.router.RouterDevice
@@ -25,6 +28,7 @@ import com.husnexa.netcontrol.router.SessionLostException
 import com.husnexa.netcontrol.router.WifiNetwork
 import com.husnexa.netcontrol.service.KeepAliveService
 import com.husnexa.netcontrol.update.Updater
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,11 +37,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 
 enum class Kind { Info, Ok, Warn, Error }
 
 data class Status(val text: String, val kind: Kind)
+
+/** The device was seen with other MACs too; the user decides whether [run] gets them as well. */
+class ExtraMacs(val dev: RouterDevice, val action: String, val macs: List<String>, val run: (List<String>) -> Unit)
 
 /** One line of the Connected Devices tab, with the nickname / trust the user chose. */
 data class DeviceRow(
@@ -80,7 +88,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- router control ----------------
     var routerUrl by mutableStateOf(store.routerUrl)
     var routerUser by mutableStateOf(store.routerUser)
-    var routerPass by mutableStateOf("") // never saved
+    private val savedPassword = SavedPassword(app)
+    var rememberPassword by mutableStateOf(savedPassword.exists)
+        private set
+    var routerPass by mutableStateOf(savedPassword.load() ?: "") // saved only while "Remember password" is ticked
+
+    /** Ticked: saved after the next login that works. Unticked: forgotten at once. */
+    fun chooseRememberPassword(on: Boolean) {
+        rememberPassword = on
+        if (!on) savedPassword.forget()
+    }
+
+    private fun keepPassword(password: String) {
+        if (rememberPassword && !savedPassword.save(password)) {
+            rememberPassword = false
+            savedPassword.forget()
+            _messages.tryEmit("This phone could not save the password, so it is not remembered.")
+        }
+    }
+
     var routerStatus by mutableStateOf(
         Status("Enter the modem (192.168.100.1) admin username & password to block / limit devices.", Kind.Info),
     )
@@ -96,10 +122,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var limitTarget by mutableStateOf<RouterDevice?>(null)
     var blockOwnConfirm by mutableStateOf<RouterDevice?>(null)
 
+    var extraMacs by mutableStateOf<ExtraMacs?>(null)
+
     private var client: FiberHomeClient? = null
+
+    /** The modem handles one request at a time, so everything sent to it (logout too) waits its turn here. */
+    private val modemLane = Dispatchers.IO.limitedParallelism(1)
+
+    /** Runs [work] on the modem and gives the result to [done] on the main thread, unless that login has ended meanwhile. */
+    private fun <T> onModem(c: FiberHomeClient, work: suspend () -> T, done: (Result<T>) -> Unit): Job =
+        viewModelScope.launch(modemLane) {
+            val r = runCatching { work() }
+            withContext(Dispatchers.Main) {
+                if (client !== c) return@withContext
+                if (r.exceptionOrNull() is SessionLostException) sessionEnded() else done(r)
+            }
+        }
+
+    /** For commands: any failure other than a lost session becomes a message. */
+    private fun ActionResult?.orFailure(e: Throwable?): ActionResult =
+        this ?: ActionResult(false, "Failed: ${e?.message ?: e?.javaClass?.simpleName}")
+
+    /** Forgets the login and everything that belongs to it. */
+    private fun clearSession() {
+        client = null
+        speedJob?.cancel()
+        loggedIn = false
+        if (rememberPassword) routerPass = savedPassword.load() ?: "" // the login form comes back filled in
+        routerDevices = emptyList()
+        limitTarget = null
+        blockOwnConfirm = null
+        extraMacs = null
+        actionBusy = false
+        wifiList = emptyList()
+        wifiBusy = false
+        wifiNote = null
+        parental = null
+        parentalBusy = false
+        parentalNote = null
+        passwordBusy = false
+        passwordNote = null
+        restartBusy = false
+        speedTest = SpeedTestState.Idle
+    }
+
     private val knownMacs = store.knownMacs()
     private val routerNames = store.routerNames()
-    private val genericNames = setOf("", "-", "unknown", "unnamed device", "blocked device (offline)")
 
     private fun setRouterStatus(text: String, kind: Kind) {
         routerStatus = Status(text, kind)
@@ -119,7 +187,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val url = normalizeUrl(routerUrl)
         val user = routerUser.trim().ifEmpty { "admin" }
-        if (url.contains("192.168.1.1")) {
+        if (runCatching { java.net.URI(url).host }.getOrNull() == "192.168.1.1") {
             setRouterStatus(
                 "192.168.1.1 is the main router: it only shows a device list. Use the modem at http://192.168.100.1 to Block or limit devices.",
                 Kind.Warn,
@@ -130,7 +198,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.routerUser = user
         loginBusy = true
         setRouterStatus("Connecting to $url ...", Kind.Info)
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(modemLane) {
             val wifi = WifiInfoUtil.current(getApplication())
             if (!wifi.connected) {
                 withContext(Dispatchers.Main) {
@@ -139,7 +207,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 return@launch
             }
-            val c = FiberHomeClient(url, wifi.network)
+            val c = FiberHomeClient(url, store.limitsBeforeBlock()) {
+                WifiInfoUtil.current(getApplication()).network ?: throw NotSentException("the Wi-Fi connection changed or is off")
+            }
             val r = try {
                 c.login(user, pw)
             } catch (e: Exception) {
@@ -159,9 +229,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (r.ok) {
                     client = c
                     loggedIn = true
+                    keepPassword(pw)
                     routerPass = "" // do not keep the password in memory longer than needed
-                    routerDevices = devs
-                    rememberDevices()
+                    showDevices(devs)
                     setRouterStatus(
                         if (msg.startsWith("Logged in, but")) msg else "Connected as ${c.username} — ${devs.size} device(s) loaded from router.",
                         if (msg.startsWith("Logged in, but")) Kind.Warn else Kind.Ok,
@@ -177,48 +247,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         if (actionBusy || !loggedIn) return
         setRouterStatus("Refreshing device list from router...", Kind.Info)
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = runCatching { c.getDevices() }
-            withContext(Dispatchers.Main) {
-                result.onSuccess {
-                    routerDevices = it
-                    rememberDevices()
-                    setRouterStatus("Loaded ${it.size} device(s) from router.", Kind.Ok)
-                }.onFailure {
-                    if (it is SessionLostException) sessionEnded()
-                    else setRouterStatus("Refresh failed: ${it.message ?: it.javaClass.simpleName}", Kind.Error)
-                }
-            }
+        onModem(c, { c.getDevices() }) { result ->
+            result.onSuccess {
+                showDevices(it)
+                setRouterStatus("Loaded ${it.size} device(s) from router.", Kind.Ok)
+            }.onFailure { setRouterStatus("Refresh failed: ${it.message ?: it.javaClass.simpleName}", Kind.Error) }
         }
     }
 
     /** The modem dropped our login (it keeps one session and times it out): say so and show the login form instead of a dead list. */
     private fun sessionEnded() {
-        client = null
-        loggedIn = false
-        routerDevices = emptyList()
-        wifiList = emptyList()
-        parental = null
-        speedTest = SpeedTestState.Idle
+        val c = client
+        clearSession()
+        // in case the modem still counts us as logged in: it allows one login only
+        if (c != null) viewModelScope.launch(modemLane) { c.logout() }
         setRouterStatus("The modem ended your session (it logs out idle sessions). Log in again to continue.", Kind.Warn)
     }
 
+    /** An action that is still running on the modem is finished first: the logout waits behind it. */
     fun logout() {
-        val c = client
+        val c = client ?: return
+        clearSession()
         setRouterStatus("Logging out from router...", Kind.Warn)
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                c?.logout()
-            } catch (_: Exception) {
-            }
+        viewModelScope.launch(modemLane) {
+            val ok = c.logout()
             withContext(Dispatchers.Main) {
-                client = null
-                loggedIn = false
-                routerDevices = emptyList()
-                wifiList = emptyList()
-                parental = null
-                speedTest = SpeedTestState.Idle
-                setRouterStatus("Logged out from router. The router session is now free.", Kind.Ok)
+                if (client != null || loginBusy) return@withContext // already logging in again
+                if (ok) setRouterStatus("Logged out from router. The router session is now free.", Kind.Ok)
+                else setRouterStatus("Logged out here, but the modem could not be reached. It frees the login by itself after a few minutes.", Kind.Warn)
             }
         }
     }
@@ -236,69 +292,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (wifiBusy) return
         wifiBusy = true
         wifiNote = Status("Reading the Wi-Fi settings from the modem...", Kind.Info)
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = runCatching { c.getWifi() }
-            withContext(Dispatchers.Main) {
-                wifiBusy = false
-                r.onSuccess {
-                    wifiList = it
-                    wifiNote = if (it.isEmpty()) Status("The modem did not return any Wi-Fi settings.", Kind.Warn) else null
-                }.onFailure { wifiNote = Status("Could not read the Wi-Fi: ${it.message ?: it.javaClass.simpleName}", Kind.Error) }
-            }
+        onModem(c, { c.getWifi() }) { r ->
+            wifiBusy = false
+            r.onSuccess {
+                wifiList = it
+                wifiNote = if (it.isEmpty()) Status("The modem did not return any Wi-Fi settings.", Kind.Warn) else null
+            }.onFailure { wifiNote = Status("Could not read the Wi-Fi: ${it.message ?: it.javaClass.simpleName}", Kind.Error) }
         }
     }
 
-    fun changeWifiName(net: WifiNetwork, name: String) = wifiChange(net, "name") { c -> c.setWifiName(net.index, name.trim()) }
+    fun changeWifiName(net: WifiNetwork, name: String) =
+        wifiChange(net, "name", { it.ssid == name.trim() }) { c -> c.setWifiName(net.index, name.trim()) }
 
-    fun changeWifiPassword(net: WifiNetwork, password: String) = wifiChange(net, "password") { c -> c.setWifiPassword(net.index, password) }
+    fun changeWifiPassword(net: WifiNetwork, password: String) =
+        wifiChange(net, "password", { it.password == password }) { c -> c.setWifiPassword(net.index, password) }
 
-    /** Wi-Fi restarts after a change, so the answer may never arrive: then read it back before saying anything. */
-    private fun wifiChange(net: WifiNetwork, what: String, send: (FiberHomeClient) -> ActionResult) {
+    /** What came back from the modem after a Wi-Fi change. [now] is null when it could not be read back. */
+    private class WifiOutcome(val sent: ActionResult, val dropped: String?, val now: WifiNetwork?)
+
+    /** Sends a change and reads it back until it shows. No answer after sending is normal (the Wi-Fi restarts); not sent is a failure. */
+    private suspend fun sendAndReadBack(c: FiberHomeClient, index: String, applied: (WifiNetwork) -> Boolean, tries: Int, send: () -> ActionResult): WifiOutcome {
+        var dropped: String? = null
+        val r = try {
+            send()
+        } catch (e: SessionLostException) {
+            throw e
+        } catch (e: NotSentException) {
+            ActionResult(false, "Nothing was changed, the modem could not be reached: ${e.message}")
+        } catch (e: IOException) {
+            dropped = e.message ?: e.javaClass.simpleName
+            ActionResult(true, "")
+        }
+        if (!r.ok) return WifiOutcome(r, null, null)
+        var now: WifiNetwork? = null
+        for (i in 1..tries) {
+            delay(3000) // the Wi-Fi needs a few seconds to restart
+            now = c.wifiNow(index) ?: now
+            if (now != null && applied(now)) break
+        }
+        return WifiOutcome(r, dropped, now)
+    }
+
+    private fun wifiChange(net: WifiNetwork, what: String, applied: (WifiNetwork) -> Boolean, send: (FiberHomeClient) -> ActionResult) {
         val c = client ?: return
         if (wifiBusy) return
         wifiBusy = true
         wifiNote = Status("Changing the Wi-Fi $what on the modem...", Kind.Warn)
-        viewModelScope.launch(Dispatchers.IO) {
-            var sendFailure: String? = null
-            val r = try {
-                send(c)
-            } catch (e: IOException) {
-                sendFailure = e.message ?: e.javaClass.simpleName
-                ActionResult(true, "")
-            } catch (e: Exception) {
-                ActionResult(false, "Failed: ${e.message ?: e.javaClass.simpleName}")
-            }
-            if (!r.ok) {
-                withContext(Dispatchers.Main) { wifiBusy = false; wifiNote = Status(r.message, Kind.Error) }
-                return@launch
-            }
-            // read it back (the Wi-Fi needs a few seconds to restart)
-            var now: WifiNetwork? = null
-            repeat(6) {
-                if (now == null) {
-                    delay(3000)
-                    now = c.wifiNow(net.index)
-                }
-            }
-            val confirmed = now
-            val ok = confirmed != null &&
-                (if (what == "name") confirmed.ssid != net.ssid else confirmed.password != net.password)
-            withContext(Dispatchers.Main) {
-                wifiBusy = false
-                if (confirmed != null) wifiList = wifiList.map { if (it.index == confirmed.index) confirmed else it }
-                wifiNote = when {
-                    ok -> Status(
-                        "Wi-Fi $what changed. Every device on that Wi-Fi was disconnected for a moment: reconnect them" +
-                            if (what == "password") " with the new password (on this phone too)." else ".",
-                        Kind.Ok,
-                    )
-                    confirmed != null -> Status("The modem answered, but the Wi-Fi $what did not change.", Kind.Error)
-                    else -> Status(
-                        "The change was sent${sendFailure?.let { " (the connection dropped: $it)" } ?: ""}, but the modem could not be reached to confirm it. " +
-                            "Reconnect to the Wi-Fi and open this page again to check.",
-                        Kind.Warn,
-                    )
-                }
+        onModem(c, { sendAndReadBack(c, net.index, applied, 6) { send(c) } }) { result ->
+            wifiBusy = false
+            val o = result.getOrNull()
+            val now = o?.now
+            if (now != null) wifiList = wifiList.map { if (it.index == now.index) now else it }
+            wifiNote = when {
+                o == null || !o.sent.ok -> Status(o?.sent.orFailure(result.exceptionOrNull()).message, Kind.Error)
+                now != null && applied(now) -> Status(
+                    "Wi-Fi $what changed. Every device on that Wi-Fi was disconnected for a moment: reconnect them" +
+                        if (what == "password") " with the new password (on this phone too)." else ".",
+                    Kind.Ok,
+                )
+                now != null -> Status("The modem answered, but the Wi-Fi $what did not change.", Kind.Error)
+                else -> Status(
+                    "The change was sent${o.dropped?.let { " (the connection dropped: $it)" } ?: ""}, but the modem could not be reached to confirm it. " +
+                        "Reconnect to the Wi-Fi and open this page again to check.",
+                    Kind.Warn,
+                )
             }
         }
     }
@@ -307,17 +364,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         if (wifiBusy) return
         wifiBusy = true
-        wifiNote = Status(if (on) "Switching the Wi-Fi on..." else "Switching the Wi-Fi off...", Kind.Warn)
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = try { c.setWifiRadio(net.index, on) } catch (e: Exception) {
-                // switching off the Wi-Fi this phone uses drops the connection: that is the expected outcome
-                if (e is IOException && !on) ActionResult(true, "Wi-Fi switched off.") else ActionResult(false, "Failed: ${e.message ?: e.javaClass.simpleName}")
-            }
-            val now = if (r.ok) runCatching { c.wifiNow(net.index) }.getOrNull() else null
-            withContext(Dispatchers.Main) {
-                wifiBusy = false
-                if (now != null) wifiList = wifiList.map { if (it.index == now.index) now else it }
-                wifiNote = Status(r.message, if (r.ok) Kind.Ok else Kind.Error)
+        val word = if (on) "on" else "off"
+        wifiNote = Status("Switching the Wi-Fi $word...", Kind.Warn)
+        onModem(c, { sendAndReadBack(c, net.index, { it.radioOn == on }, 3) { c.setWifiRadio(net.index, on) } }) { result ->
+            wifiBusy = false
+            val o = result.getOrNull()
+            val now = o?.now
+            if (now != null) wifiList = wifiList.map { if (it.index == now.index) now else it }
+            wifiNote = when {
+                o == null || !o.sent.ok -> Status(o?.sent.orFailure(result.exceptionOrNull()).message, Kind.Error)
+                now != null && now.radioOn == on -> Status("${net.band} Wi-Fi switched $word.", Kind.Ok)
+                now != null -> Status("The modem answered, but the ${net.band} Wi-Fi is not $word yet. Press Reload to look again.", Kind.Error)
+                else -> Status(
+                    "The command was sent, but the modem could not be reached to confirm it" +
+                        (if (on) "." else ". That is normal if this phone was on that Wi-Fi.") + " Reconnect and press Reload to check.",
+                    Kind.Warn,
+                )
             }
         }
     }
@@ -330,21 +392,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         if (restartBusy) return
         restartBusy = true
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = try { c.reboot() } catch (e: Exception) { ActionResult(false, "Failed: ${e.message ?: e.javaClass.simpleName}") }
-            withContext(Dispatchers.Main) {
-                restartBusy = false
-                if (r.ok) {
-                    client = null
-                    loggedIn = false
-                    routerDevices = emptyList()
-                    wifiList = emptyList()
-                    parental = null
-                    speedTest = SpeedTestState.Idle
-                    setRouterStatus("The modem is restarting. Wait about 2 minutes until the Wi-Fi is back, then log in again.", Kind.Warn)
-                } else {
-                    passwordNote = Status(r.message, Kind.Error)
-                }
+        onModem(c, { c.reboot() }) { result ->
+            restartBusy = false
+            val r = result.getOrNull().orFailure(result.exceptionOrNull())
+            if (r.ok) {
+                clearSession()
+                setRouterStatus("The modem is restarting. Wait about 2 minutes until the Wi-Fi is back, then log in again.", Kind.Warn)
+            } else {
+                passwordNote = Status(r.message, Kind.Error)
             }
         }
     }
@@ -362,13 +417,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (parentalBusy) return
         parentalBusy = true
         parentalNote = Status("Reading the parental control settings...", Kind.Info)
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = runCatching { c.getParental() }
-            withContext(Dispatchers.Main) {
-                parentalBusy = false
-                r.onSuccess { parental = it; parentalNote = null }
-                    .onFailure { parentalNote = Status(it.message ?: it.javaClass.simpleName, Kind.Error) }
-            }
+        onModem(c, { c.getParental() }) { r ->
+            parentalBusy = false
+            r.onSuccess { parental = it; parentalNote = null }
+                .onFailure { parentalNote = Status(it.message ?: it.javaClass.simpleName, Kind.Error) }
         }
     }
 
@@ -378,19 +430,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (parentalBusy) return
         parentalBusy = true
         parentalNote = Status("Saving on the modem...", Kind.Warn)
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = try { work(c) } catch (e: Exception) { ActionResult(false, "Failed: ${e.message ?: e.javaClass.simpleName}") }
-            val fresh = if (r.ok) runCatching { c.getParental() }.getOrNull() else null
-            withContext(Dispatchers.Main) {
-                parentalBusy = false
-                if (fresh != null) parental = fresh
-                val note = Status(r.message, if (r.ok) Kind.Ok else Kind.Error)
-                parentalNote = note
-                // A success message only confirms the tap; it should not stay on screen. Errors stay.
-                if (r.ok) viewModelScope.launch {
-                    kotlinx.coroutines.delay(4000)
-                    if (parentalNote === note) parentalNote = null
-                }
+        onModem(c, {
+            val r = work(c)
+            r to if (r.ok) runCatching { c.getParental() }.getOrNull() else null
+        }) { result ->
+            parentalBusy = false
+            val r = result.getOrNull()?.first.orFailure(result.exceptionOrNull())
+            result.getOrNull()?.second?.let { parental = it }
+            val note = Status(r.message, if (r.ok) Kind.Ok else Kind.Error)
+            parentalNote = note
+            // A success message only confirms the tap; it should not stay on screen. Errors stay.
+            if (r.ok) viewModelScope.launch {
+                delay(4000)
+                if (parentalNote === note) parentalNote = null
             }
         }
     }
@@ -406,26 +458,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (passwordBusy) return
         passwordBusy = true
         passwordNote = Status("Changing the modem password...", Kind.Warn)
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = try {
-                c.changeLoginPassword(old, new)
-            } catch (e: Exception) {
-                ActionResult(false, "Failed: ${e.message ?: e.javaClass.simpleName}")
-            }
-            withContext(Dispatchers.Main) {
-                passwordBusy = false
-                if (r.ok) {
-                    // the modem ends the session after a password change, like its own web page
-                    client = null
-                    loggedIn = false
-                    routerDevices = emptyList()
-                    wifiList = emptyList()
-                    parental = null
-                    passwordNote = null
-                    setRouterStatus(r.message, Kind.Ok)
-                } else {
-                    passwordNote = Status(r.message, Kind.Error)
-                }
+        onModem(c, { c.changeLoginPassword(old, new) }) { result ->
+            passwordBusy = false
+            val r = result.getOrNull().orFailure(result.exceptionOrNull())
+            if (r.ok) {
+                keepPassword(new)
+                clearSession() // the modem ends the session after a password change, like its own web page
+                setRouterStatus(r.message, Kind.Ok)
+            } else {
+                passwordNote = Status(r.message, Kind.Error)
             }
         }
     }
@@ -446,16 +487,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         if (speedTest is SpeedTestState.Running) return
         speedTest = SpeedTestState.Running("Starting", 0.0, null)
-        speedJob = viewModelScope.launch(Dispatchers.IO) {
-            val result: SpeedTestState = try {
-                val started = c.startSpeedTest()
-                if (!started.ok) SpeedTestState.Failed(started.message) else runSpeedTest(c)
-            } catch (e: SessionLostException) {
-                SpeedTestState.Failed("The modem ended your session.")
-            } catch (e: Exception) {
-                SpeedTestState.Failed("The speed test stopped: ${e.message ?: e.javaClass.simpleName}")
-            }
-            withContext(Dispatchers.Main) { speedTest = result }
+        speedJob = onModem(c, {
+            val started = c.startSpeedTest()
+            if (!started.ok) SpeedTestState.Failed(started.message) else runSpeedTest(c)
+        }) { r ->
+            speedTest = r.getOrElse { SpeedTestState.Failed("The speed test stopped: ${it.message ?: it.javaClass.simpleName}") }
         }
     }
 
@@ -490,34 +526,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- remember every MAC a named device was seen with (a phone has one private MAC per Wi-Fi name) ----
 
-    private fun nameKey(dev: RouterDevice): String {
-        val k = dev.name.trim().lowercase()
-        return if (k in genericNames) "" else k
+    /** An offline blocked device comes without a name: show the one it had when it was last seen. */
+    private fun showDevices(list: List<RouterDevice>) {
+        routerDevices = list.map { d -> if (d.connType == "Offline") d.copy(name = routerNames[d.mac] ?: d.name) else d }
+        rememberDevices()
     }
 
     private fun rememberDevices() {
-        var macsChanged = false
         var namesChanged = false
         for (dev in routerDevices) {
-            val key = nameKey(dev)
             val mac = dev.mac.uppercase()
-            if (key.isEmpty() || dev.connType == "Offline") continue
-            val list = knownMacs.getOrPut(key) { mutableListOf() }
-            if (mac !in list) { list += mac; macsChanged = true }
+            if (dev.connType == "Offline" || DeviceMacs.key(dev.name).isEmpty()) continue
             if (routerNames[mac] != dev.name) { routerNames[mac] = dev.name; namesChanged = true }
         }
-        if (macsChanged) store.saveKnownMacs(knownMacs)
+        if (DeviceMacs.remember(knownMacs, routerDevices)) store.saveKnownMacs(knownMacs)
         if (namesChanged) {
             store.saveRouterNames(routerNames)
             if (scanRaw.isNotEmpty()) rebuildRows() // show the real names in Connected Devices
         }
     }
 
-    private fun allMacs(dev: RouterDevice): List<String> {
-        val macs = mutableListOf(dev.mac.uppercase())
-        val key = nameKey(dev)
-        if (key.isNotEmpty() && !isThisPhone(dev)) knownMacs[key]?.forEach { if (it !in macs) macs += it }
-        return macs
+    /** Runs the action on the device; asks first when it may have other MACs, because a name alone does not prove it. */
+    private fun withMacs(dev: RouterDevice, action: String, run: (List<String>) -> Unit) {
+        val own = dev.mac.uppercase()
+        val extras = DeviceMacs.extras(dev, routerDevices, knownMacs, WifiInfoUtil.current(getApplication()).localIp)
+        if (extras.isEmpty()) run(listOf(own)) else extraMacs = ExtraMacs(dev, action, extras, run)
     }
 
     fun isThisPhone(dev: RouterDevice): Boolean = dev.ip == WifiInfoUtil.current(getApplication()).localIp
@@ -527,10 +560,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (macs.size == 1) return first
         var extraOk = 0
         for (m in macs.drop(1)) {
-            val ok = try { fn(m).ok } catch (_: Exception) { false }
+            val ok = try { fn(m).let { it.ok && !it.partial } } catch (e: SessionLostException) { throw e } catch (_: Exception) { false }
             if (ok) extraOk++
         }
-        return ActionResult(first.ok, first.message + "  (+$extraOk/${macs.size - 1} other MAC(s) of $name, e.g. its other Wi-Fi band)")
+        return ActionResult(
+            first.ok, first.message + "  (+$extraOk/${macs.size - 1} other MAC(s) of $name)",
+            partial = first.partial || extraOk < macs.size - 1,
+        )
     }
 
     // ---- Block / Unblock / Speed Limit / Reset ----
@@ -553,14 +589,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         runBlock(dev)
     }
 
-    fun runBlock(dev: RouterDevice) {
-        val c = client ?: return
-        if (!startAction()) return
-        val action = if (dev.isBlocked) "Unblocking" else "Blocking"
-        setRouterStatus("$action ${dev.name} (${dev.mac})...", Kind.Warn)
-        val macs = allMacs(dev)
-        runAction(action) {
-            applyToMacs({ if (dev.isBlocked) c.unblockMac(it) else c.blockMac(it) }, macs, dev.name)
+    fun runBlock(dev: RouterDevice) = withMacs(dev, if (dev.isBlocked) "Unblock" else "Block") { macs ->
+        val c = client
+        if (c != null && startAction()) {
+            val action = if (dev.isBlocked) "Unblocking" else "Blocking"
+            setRouterStatus("$action ${dev.name} (${dev.mac})...", Kind.Warn)
+            runAction(c, action) { applyToMacs({ if (dev.isBlocked) c.unblockMac(it) else c.blockMac(it) }, macs, dev.name) }
         }
     }
 
@@ -569,53 +603,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val mbps = text.trim().replace(',', '.').toDoubleOrNull()
         if (mbps == null || !mbps.isFinite() || mbps < 0) return "Enter a positive number such as 2 or 5, or 0 for unlimited."
         val kbps = if (mbps > 0) maxOf(1, (mbps * 1024).toInt()) else 0
-        val c = client ?: return "Not logged in."
-        if (!startAction()) return null
-        setRouterStatus(
-            if (kbps == 0) "Removing the speed limit of ${dev.name}..." else "Applying ${com.husnexa.netcontrol.ui.fmtNumber(mbps)} Mbps (download and upload) to ${dev.name}...",
-            Kind.Warn,
-        )
-        val macs = allMacs(dev)
-        runAction("Speed limit") { applyToMacs({ c.setSpeedLimitMac(it, kbps, kbps) }, macs, dev.name) }
+        if (client == null) return "Not logged in."
+        withMacs(dev, "Set the speed limit") { macs ->
+            val c = client
+            if (c != null && startAction()) {
+                setRouterStatus(
+                    if (kbps == 0) "Removing the speed limit of ${dev.name}..." else "Applying ${com.husnexa.netcontrol.ui.fmtNumber(mbps)} Mbps (download and upload) to ${dev.name}...",
+                    Kind.Warn,
+                )
+                runAction(c, "Speed limit") { applyToMacs({ c.setSpeedLimitMac(it, kbps, kbps) }, macs, dev.name) }
+            }
+        }
         return null
     }
 
-    fun resetSpeed(dev: RouterDevice) {
-        val c = client ?: return
-        if (!startAction()) return
-        setRouterStatus("Resetting speed limit of ${dev.name}...", Kind.Warn)
-        val macs = allMacs(dev)
-        runAction("Reset") { applyToMacs({ c.setSpeedLimitMac(it, 0, 0) }, macs, dev.name) }
+    fun resetSpeed(dev: RouterDevice) = withMacs(dev, "Reset the speed") { macs ->
+        val c = client
+        if (c != null && startAction()) {
+            setRouterStatus("Resetting speed limit of ${dev.name}...", Kind.Warn)
+            runAction(c, "Reset") { applyToMacs({ c.setSpeedLimitMac(it, 0, 0) }, macs, dev.name) }
+        }
     }
 
-    private fun runAction(label: String, work: () -> ActionResult) {
-        val c = client
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = try {
+    private fun runAction(c: FiberHomeClient, label: String, work: () -> ActionResult) {
+        onModem(c, {
+            try {
                 work()
-            } catch (e: Exception) {
-                ActionResult(false, "$label failed: ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                store.saveLimitsBeforeBlock(c.limitsBeforeBlock)
             }
+        }) { done ->
+            val result = done.getOrElse { ActionResult(false, "$label failed: ${it.javaClass.simpleName}: ${it.message}") }
             if (!result.ok) {
-                withContext(Dispatchers.Main) {
-                    actionBusy = false
-                    setRouterStatus(result.message, Kind.Error)
-                }
-                return@launch
+                actionBusy = false
+                setRouterStatus(result.message, Kind.Error)
+                return@onModem
             }
-            withContext(Dispatchers.Main) { setRouterStatus("${result.message}  Updating the list...", Kind.Ok) }
-            val list = runCatching { c?.getDevices() ?: emptyList() }
-            withContext(Dispatchers.Main) {
+            val kind = if (result.partial) Kind.Warn else Kind.Ok
+            setRouterStatus("${result.message}  Updating the list...", kind)
+            onModem(c, { c.getDevices() }) { list ->
                 actionBusy = false
                 list.onSuccess {
-                    routerDevices = it
-                    rememberDevices()
-                    setRouterStatus(result.message, Kind.Ok)
+                    showDevices(it)
+                    setRouterStatus(result.message, kind)
                 }.onFailure {
-                    if (it is SessionLostException) { sessionEnded(); return@onFailure }
                     // the action worked, but the cards still show the old state: say so instead of looking finished
                     setRouterStatus(
-                        "${result.message}  The list could not be refreshed (${it.javaClass.simpleName}: ${it.message}). Pull down or press Refresh.",
+                        "${result.message}  The list could not be refreshed (${it.javaClass.simpleName}: ${it.message}). Press Refresh.",
                         Kind.Warn,
                     )
                 }
@@ -641,15 +675,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseAutoScan(on: Boolean) {
         autoScan = on
         store.autoScan = on
+        runAutoScan(on)
+    }
+
+    private var lastScan = 0L // elapsed time, so turning the phone does not start another scan
+
+    /** Scans every 30 s, only while the app is on screen. */
+    private fun runAutoScan(on: Boolean) {
         autoJob?.cancel()
         if (on) {
             autoJob = viewModelScope.launch {
                 while (isActive) {
+                    val wait = lastScan + 30_000 - android.os.SystemClock.elapsedRealtime()
+                    if (lastScan != 0L && wait > 0) delay(wait)
                     if (!scanning) scan()
                     delay(30_000)
                 }
             }
         }
+    }
+
+    fun onAppStarted() {
+        runAutoScan(autoScan)
+        // the first check is made in init; look again when the app comes back after a long time in the background
+        if (lastUpdateCheck != 0L && android.os.SystemClock.elapsedRealtime() - lastUpdateCheck > UPDATE_CHECK_EVERY_MS &&
+            updateState is UpdateState.Idle
+        ) checkUpdate(silent = true)
+    }
+
+    fun onAppStopped() {
+        autoJob?.cancel()
     }
 
     fun scan() {
@@ -660,6 +715,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         scanning = true
+        lastScan = android.os.SystemClock.elapsedRealtime()
         scanProgress = 0f
         scanStatus = "Scanning ${wifi.localIp.substringBeforeLast('.')}.1-254 ..."
         val routerMacs = routerDevices.filter { it.ip != "-" && it.ip.isNotEmpty() }.associate { it.ip to it.mac.uppercase() }
@@ -730,7 +786,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun pingOnce() {
         val w = WifiInfoUtil.current(getApplication())
         val (inet, gw) = withContext(Dispatchers.IO) {
-            Ping.ms("8.8.8.8") to (if (w.gatewayIp.isNotEmpty()) Ping.ms(w.gatewayIp) else null)
+            Ping.ms("8.8.8.8") to (if (w.gatewayIp.isNotEmpty()) Ping.ms(w.gatewayIp, network = w.network) else null)
         }
         wifi = w
         inetPingMs = inet
@@ -784,6 +840,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResumed() {
         syncNotificationFlag()
         usageAccess = AppUsage.hasAccess(getApplication())
+        resumed = true
+        pendingInstall?.let { startInstaller(it) }
+    }
+
+    fun onAppPaused() {
+        resumed = false
     }
 
     fun chooseStartOnBoot(on: Boolean) {
@@ -796,8 +858,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var confirmUpdate by mutableStateOf<Updater.Info?>(null)
 
+    private var lastUpdateCheck = 0L
+
     fun checkUpdate(silent: Boolean) {
         if (updateState is UpdateState.Checking || updateState is UpdateState.Downloading) return
+        lastUpdateCheck = android.os.SystemClock.elapsedRealtime()
         if (!silent) updateState = UpdateState.Checking
         viewModelScope.launch(Dispatchers.IO) {
             val result = runCatching { Updater.check(BuildConfig.VERSION_NAME) }
@@ -817,29 +882,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var resumed = false
+    private var pendingInstall: File? = null // downloaded and verified, waiting for the app to be on screen
+
     fun installUpdate(info: Updater.Info) {
         confirmUpdate = null
+        if (updateState is UpdateState.Downloading) return
+        // asked before the download, so nothing is downloaded for nothing
+        if (!Updater.ensureInstallAllowed(getApplication())) {
+            _messages.tryEmit("Allow \"Install unknown apps\" for Husnexa Net Control, then press Update again.")
+            return
+        }
         updateState = UpdateState.Downloading(0)
         viewModelScope.launch(Dispatchers.IO) {
             val result = runCatching {
                 Updater.download(getApplication(), info) { p -> updateState = UpdateState.Downloading(p) }
+                    .also { Updater.verifyIsThisApp(getApplication(), it) }
             }
             withContext(Dispatchers.Main) {
+                updateState = UpdateState.Available(info)
                 result.onSuccess { file ->
-                    runCatching { client?.logout() } // free the modem's single login before the app is replaced
-                    val started = Updater.install(getApplication(), file)
-                    updateState = UpdateState.Available(info)
-                    if (!started) _messages.tryEmit("Allow \"Install unknown apps\" for Husnexa Net Control, then press Update again.")
+                    if (resumed) startInstaller(file) else pendingInstall = file // Android blocks windows from the background
                 }.onFailure {
-                    updateState = UpdateState.Available(info)
                     _messages.tryEmit("Update failed: ${(it.message ?: it.javaClass.simpleName).trimEnd('.')}. The current version is unchanged.")
                 }
             }
         }
     }
 
+    private fun startInstaller(file: File) {
+        pendingInstall = null
+        val c = client
+        clearSession()
+        viewModelScope.launch {
+            if (c != null) {
+                setRouterStatus("Logged out from router for the update.", Kind.Info)
+                withContext(modemLane) { c.logout() } // free the modem's single login before the app is replaced
+            }
+            runCatching { Updater.install(getApplication(), file) }
+                .onFailure { _messages.tryEmit("Android could not open the installer: ${it.message}") }
+        }
+    }
+
     init {
-        if (autoScan) chooseAutoScan(true)
         if (store.showNotification) runCatching { KeepAliveService.start(app) }
         viewModelScope.launch {
             delay(4000) // quiet check shortly after start, like the desktop app
@@ -850,7 +935,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         // free the modem's single login session when the app is closed (same as the desktop app does)
         val c = client
-        if (c != null && c.loggedIn) Thread { runCatching { c.logout() } }.start()
+        if (c != null && c.loggedIn) CoroutineScope(modemLane).launch { c.logout() } // behind an action that is still running
         super.onCleared()
     }
 }
+
+private const val UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000L

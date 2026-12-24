@@ -61,9 +61,22 @@ class UpdaterTest {
         assertNull(Updater.check("1.1.1", api, hosts))
     }
 
-    @Test fun releaseWithoutDigestStillWorks() {
+    @Test fun releaseWithoutDigestIsShownButNeverDownloaded() {
         json = release("v1.2.0", digest = "")
-        assertEquals("", Updater.check("1.1.1", api, hosts)!!.sha256)
+        val info = Updater.check("1.1.1", api, hosts)!!
+        val e = runCatching { Updater.download(FakeContext.create(), info) { } }.exceptionOrNull()
+        assertTrue(e.toString(), e is java.io.IOException && "checksum" in e.message!!)
+    }
+
+    @Test fun redirectToAnotherHostIsRefusedBeforeItIsAsked() {
+        var asked = 0
+        val other = MiniHttpServer { _, _, _ -> asked++; MiniHttpServer.Reply(200) }
+        val first = MiniHttpServer { _, _, _ -> MiniHttpServer.Reply(302, headers = mapOf("Location" to "http://localhost:${other.port}/x.apk")) }
+        try {
+            val e = runCatching { Updater.open("http://127.0.0.1:${first.port}/a", hosts) { require(it.host in hosts) } }.exceptionOrNull()
+            assertTrue(e is IllegalArgumentException)
+            assertEquals(0, asked)
+        } finally { first.stop(); other.stop() }
     }
 
     @Test fun untrustedUpdateAddressIsRefused() {

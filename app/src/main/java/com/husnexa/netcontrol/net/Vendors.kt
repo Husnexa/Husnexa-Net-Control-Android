@@ -27,6 +27,9 @@ D8:07:B6=TP-Link;E8:48:B8=TP-Link;C8:3A:35=Tenda;D8:32:14=Tenda;CC:2D:E0=MikroTi
         if (i <= 0) null else e.substring(0, i).trim() to e.substring(i + 1).trim()
     }.toMap()
 
+    /** Prefixes the online list did not know, so they are not asked again on every scan. */
+    private val misses = java.util.Collections.synchronizedSet(HashSet<String>())
+
     /** Android and iOS set the "locally administered" bit on private (random) MACs. */
     fun isRandomized(mac: String): Boolean {
         val first = mac.replace("-", ":").split(":").firstOrNull() ?: return false
@@ -41,10 +44,11 @@ D8:07:B6=TP-Link;E8:48:B8=TP-Link;C8:3A:35=Tenda;D8:32:14=Tenda;CC:2D:E0=MikroTi
         if (isRandomized(norm)) return "Mobile (Private MAC)"
         val cache = store.ouiCache()
         cache[prefix]?.let { return it }
-        if (allowOnline) {
-            try {
-                val r = Http.request("https://api.macvendors.com/$norm", headers = mapOf("User-Agent" to "NetControl/1.0"), timeoutMs = 1500)
+        if (allowOnline && prefix.length == 8 && prefix !in misses) {
+            try { // only the maker part (first half) of the MAC leaves the phone, never the full address
+                val r = Http.request("https://api.macvendors.com/$prefix", headers = mapOf("User-Agent" to "NetControl/1.0"), timeoutMs = 1500)
                 val v = r.body.trim()
+                if (r.code == 404) misses += prefix
                 if (r.code == 200 && v.isNotEmpty() && !v.contains("errors", true) && v.length < 60) {
                     cache[prefix] = v
                     store.saveOuiCache(cache)

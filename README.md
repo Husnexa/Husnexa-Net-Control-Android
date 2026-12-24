@@ -42,7 +42,7 @@ Direct link to the newest file:
 
 ## Features
 
-- **Router** – log in to the modem (`http://192.168.100.1`, admin account) and use five sections:
+- **Router** – log in to the modem (`http://192.168.100.1`, admin account; tick **Remember password** to type it only once) and use five sections:
   - **Devices**: every device with its real name, **Block** and **Speed Limit**
   - **Wi-Fi**: change the name and password, switch 2.4 GHz / 5 GHz on or off
   - **Speed test**: the modem's own internet line (download and upload)
@@ -61,9 +61,12 @@ MAC, set the phone's Wi-Fi privacy option to "Use device MAC".
 
 ## Privacy
 
-The modem password is typed into the app and sent only to your own modem; it is not stored. The update check is one
-anonymous HTTPS request to the GitHub API for this repository's latest release. Nothing about you or your network is
-sent anywhere else. Use it only on a network you own or administer.
+The modem password is sent only to your own modem. It is saved only when you tick **Remember password**: encrypted with a
+key in this phone's Android Keystore, and deleted when you remove the tick. The update check is one
+anonymous HTTPS request to the GitHub API for this repository's latest release. To show a device's maker, the app asks
+api.macvendors.com about the first half of its MAC address (the part that names the maker, never the full address).
+Internet ping goes to 8.8.8.8. Nothing else about you or your network is sent anywhere. Use it only on a network you own
+or administer.
 
 ## Build
 

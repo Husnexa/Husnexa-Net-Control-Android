@@ -51,7 +51,7 @@ object Scanner {
         coroutineScope {
             hosts.map { ip ->
                 async {
-                    gate.withPermit { if (ip != local && Ping.reachable(ip)) alive += ip }
+                    gate.withPermit { if (ip != local && Ping.reachable(ip, wifi.network)) alive += ip }
                     val d = done.incrementAndGet()
                     if (d % 8 == 0 || d == hosts.size) onProgress(d, hosts.size)
                 }
@@ -78,7 +78,7 @@ object Scanner {
                         else -> "Device"
                     }
                     val name = if (role == "This phone") android.os.Build.MODEL
-                    else resolveName(ip, wifi.network).ifEmpty { ssdp[ip].orEmpty() }
+                    else resolveName(ip, wifi).ifEmpty { ssdp[ip].orEmpty() }
                     ScanDevice(
                         ip = ip,
                         mac = mac,
@@ -113,8 +113,9 @@ object Scanner {
         return out
     }
 
-    private suspend fun resolveName(ip: String, network: Network?): String {
-        val dns = withTimeoutOrNull(1200) {
+    private suspend fun resolveName(ip: String, wifi: WifiState): String {
+        // reverse DNS always uses the default network: skip it when that is not the Wi-Fi
+        val dns = if (!wifi.isDefault) "" else withTimeoutOrNull(1200) {
             withContext(Dispatchers.IO) {
                 try {
                     val h = InetAddress.getByName(ip).canonicalHostName
@@ -125,7 +126,7 @@ object Scanner {
             }
         }.orEmpty()
         if (dns.isNotEmpty()) return dns
-        return netbiosName(ip, network)
+        return netbiosName(ip, wifi.network)
     }
 
     /** NetBIOS node status query (UDP 137): Windows PCs, printers and many TVs answer with their name. */

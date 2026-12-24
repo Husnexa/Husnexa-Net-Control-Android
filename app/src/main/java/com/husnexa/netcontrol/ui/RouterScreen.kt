@@ -6,6 +6,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import com.husnexa.netcontrol.router.WifiNetwork
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +37,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -55,7 +59,10 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +95,8 @@ fun RouterScreen(vm: MainViewModel) {
     var modemPassDialog by remember { mutableStateOf(false) }
     var restartDialog by remember { mutableStateOf(false) }
     var radioOffFor by remember { mutableStateOf<WifiNetwork?>(null) }
+
+    SecureWhile(showPass && !vm.loggedIn && vm.routerPass.isNotEmpty())
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -136,6 +145,17 @@ fun RouterScreen(vm: MainViewModel) {
                             }
                         },
                     )
+                    if (!vm.loggedIn) Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).toggleable(
+                            value = vm.rememberPassword, enabled = !vm.loginBusy, role = Role.Checkbox,
+                            onValueChange = { vm.chooseRememberPassword(it) },
+                        ),
+                    ) {
+                        Checkbox(checked = vm.rememberPassword, onCheckedChange = null, enabled = !vm.loginBusy)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Remember password", fontSize = 14.sp)
+                    }
                     if (!vm.loggedIn) Button(
                         onClick = { focus.clearFocus(); vm.connect() },
                         enabled = !vm.loginBusy,
@@ -164,7 +184,7 @@ fun RouterScreen(vm: MainViewModel) {
                     }
                     Text(
                         vm.routerStatus.text, color = kindColor(vm.routerStatus.kind), fontSize = 13.sp,
-                        modifier = Modifier.semantics { contentDescription = "Status: ${vm.routerStatus.text}" },
+                        modifier = Modifier.semantics { contentDescription = "Status: ${vm.routerStatus.text}"; liveRegion = LiveRegionMode.Polite },
                     )
                 }
             }
@@ -173,7 +193,7 @@ fun RouterScreen(vm: MainViewModel) {
         if (!vm.loggedIn) {
             item {
                 Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Image(painterResource(R.drawable.app_logo), contentDescription = "Husnexa Net Control logo", modifier = Modifier.height(150.dp))
+                    Image(painterResource(R.drawable.app_logo), contentDescription = "Husnexa Net Control logo", modifier = Modifier.height(112.dp))
                     Text(
                         "Log in to the modem to see every device with its real name.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
@@ -231,6 +251,23 @@ fun RouterScreen(vm: MainViewModel) {
 
     // ---- dialogs ----
     vm.limitTarget?.let { dev -> LimitDialog(dev, vm) }
+    vm.extraMacs?.let { x ->
+        val own = x.dev.mac.uppercase()
+        val answer: (List<String>) -> Unit = { vm.extraMacs = null; x.run(it) }
+        AlertDialog(
+            onDismissRequest = { vm.extraMacs = null },
+            title = { Text("${x.action} for the other addresses too?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("A device named '${x.dev.name}' was seen earlier with other MAC addresses. They can be the same phone on the other Wi-Fi band, or a different device with the same name.")
+                    x.macs.forEach { Text(it, fontFamily = FontFamily.Monospace, fontSize = 13.sp) }
+                    TextButton(colors = accentText(), onClick = { answer(listOf(own) + x.macs) }) { Text("Yes, all of them") }
+                }
+            },
+            confirmButton = { TextButton(colors = accentText(), onClick = { answer(listOf(own)) }) { Text("Only $own") } },
+            dismissButton = { TextButton(colors = accentText(), onClick = { vm.extraMacs = null }) { Text("Cancel") } },
+        )
+    }
     vm.blockOwnConfirm?.let { dev ->
         AlertDialog(
             onDismissRequest = { vm.blockOwnConfirm = null },
@@ -250,7 +287,7 @@ fun RouterScreen(vm: MainViewModel) {
 @Composable
 private fun DeviceCard(dev: RouterDevice, vm: MainViewModel) {
     val a = LocalAppColors.current
-    val limit = if (!dev.hasLimit) "Unlimited" else "Limit: ↓ ${fmtKbps(dev.maxDsKbps)} / ↑ ${fmtKbps(dev.maxUsKbps)}"
+    val limit = if (dev.isBlocked) null else if (!dev.hasLimit) "Unlimited" else "Limit: ↓ ${fmtKbps(dev.maxDsKbps)} / ↑ ${fmtKbps(dev.maxUsKbps)}"
     AppCard {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -268,10 +305,11 @@ private fun DeviceCard(dev: RouterDevice, vm: MainViewModel) {
             )
             Spacer(Modifier.height(6.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilledTonalButton(onClick = { vm.limitTarget = dev }, enabled = !vm.actionBusy, colors = tonalColors()) {
+                // a blocked device is held by an 8 Kbps throttle: changing the speed would undo part of the block
+                if (!dev.isBlocked) FilledTonalButton(onClick = { vm.limitTarget = dev }, enabled = !vm.actionBusy, colors = tonalColors()) {
                     Icon(Icons.Filled.Speed, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Speed Limit")
                 }
-                if (dev.hasLimit) {
+                if (dev.hasLimit && !dev.isBlocked) {
                     OutlinedButton(onClick = { vm.resetSpeed(dev) }, enabled = !vm.actionBusy) {
                         Icon(Icons.Filled.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Reset Speed")
                     }
@@ -299,7 +337,7 @@ private fun LimitDialog(dev: RouterDevice, vm: MainViewModel) {
         onDismissRequest = { vm.limitTarget = null },
         title = { Text("Set speed limit") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Speed limit in Mbps for ${dev.name} (${dev.mac}). It applies to download AND upload.\nExamples: 2 = 2 Mbps, 5 = 5 Mbps, 0 = Unlimited")
                 OutlinedTextField(
                     value = text, onValueChange = { text = it; error = null }, singleLine = true, label = { Text("Mbps") },

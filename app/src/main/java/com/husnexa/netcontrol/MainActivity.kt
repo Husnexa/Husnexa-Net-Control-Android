@@ -99,9 +99,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        vm.onAppStarted()
+    }
+
     override fun onResume() {
         super.onResume()
         vm.onAppResumed()
+    }
+
+    override fun onPause() {
+        vm.onAppPaused()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        vm.onAppStopped()
+        super.onStop()
     }
 
     @OptIn(ExperimentalMaterial3Api::class)

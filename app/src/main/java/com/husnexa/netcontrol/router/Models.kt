@@ -14,4 +14,5 @@ data class RouterDevice(
     val hasLimit: Boolean get() = maxDsKbps > 0 || maxUsKbps > 0
 }
 
-data class ActionResult(val ok: Boolean, val message: String)
+/** [partial]: some of the steps worked, so it must not be shown as a full success. */
+data class ActionResult(val ok: Boolean, val message: String, val partial: Boolean = false)

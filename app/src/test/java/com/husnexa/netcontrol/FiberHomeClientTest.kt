@@ -16,7 +16,7 @@ class FiberHomeClientTest {
 
     @Before fun setUp() {
         modem = FakeModem()
-        client = FiberHomeClient(modem.url, null)
+        client = FiberHomeClient(modem.url) { null }
     }
 
     @After fun tearDown() = modem.stop()
@@ -50,7 +50,7 @@ class FiberHomeClientTest {
     }
 
     @Test fun unreachableModemGivesReadableError() {
-        val dead = FiberHomeClient("http://127.0.0.1:1", null)
+        val dead = FiberHomeClient("http://127.0.0.1:1") { null }
         val r = dead.login("admin", "test1234")
         assertFalse(r.ok)
         assertTrue(r.message, r.message.startsWith("Router unreachable"))
@@ -145,6 +145,97 @@ class FiberHomeClientTest {
         assertTrue(modem.macList.isEmpty())
         assertEquals(1, modem.macMode)
         assertTrue(r.message, r.message.contains("LAN filter: failed"))
+        assertTrue("part of the block failed, so it is not a full success", r.partial)
+    }
+
+    @Test fun unblockNeverEditsAWhitelist() {
+        login()
+        modem.wlanMode = 2; modem.wlanEnabled = true; modem.wlanList += laptop
+        modem.macMode = 1; modem.macList += laptop
+        client.unblockMac(laptop)
+        assertEquals(listOf(laptop), modem.wlanList)
+        assertEquals(listOf(laptop), modem.macList)
+    }
+
+    @Test fun blacklistModeIsSetBeforeTheWifiListIsSwitchedOn() {
+        login()
+        modem.wlanMode = 2; modem.wlanEnabled = false
+        assertTrue(client.blockMac(laptop).ok)
+        val mode = modem.commands.indexOf("SET_MAP_MAC_FILTER_MODE")
+        assertTrue(mode >= 0 && mode < modem.commands.indexOf("SET_MAP_MAC_FILTER_ENABLE"))
+    }
+
+    @Test fun slashesAreNotEscapedInRequests() {
+        login()
+        client.setSpeedLimitMac(laptop, 2048, 2048)
+        val body = modem.bodies.first { "SET_RATELIMIT\"" in it }
+        assertTrue(body, "${laptop.lowercase()}/2048" in body)
+        assertFalse(body, "\\/" in body)
+    }
+
+    @Test fun jsonWriterRoundTrips() {
+        val o = org.json.JSONObject().put("a", "x/\"\\\n\u0001é").put("b", true).put("n", 5).put("z", org.json.JSONObject.NULL)
+            .put("l", org.json.JSONArray(listOf(1, "2/3")))
+        val text = com.husnexa.netcontrol.router.ModemJson.write(o)
+        val back = org.json.JSONObject(text)
+        for (k in listOf("a", "b", "n")) assertEquals(o.get(k), back.get(k))
+        assertTrue(back.isNull("z"))
+        assertEquals("2/3", back.getJSONArray("l").getString(1))
+        assertFalse("\\/" in text)
+    }
+
+    @Test fun lostSessionIsReportedByEveryCommand() {
+        login()
+        modem.logged = false
+        for (work in listOf<() -> Any>({ client.blockMac(laptop) }, { client.setSpeedLimitMac(laptop, 1, 1) }, { client.getWifi() }, { client.getParental() }, { client.reboot() }, { client.getDevices() })) {
+            var lost = false
+            try { work() } catch (_: com.husnexa.netcontrol.router.SessionLostException) { lost = true }
+            assertTrue(lost)
+        }
+    }
+
+    @Test fun unblockPutsTheEarlierLimitBack() {
+        login()
+        client.setSpeedLimitMac(laptop, 2048, 1024)
+        client.blockMac(laptop); client.blockMac(laptop)
+        assertEquals(8, modem.down[laptop.lowercase()])
+        assertTrue(client.unblockMac(laptop).ok)
+        assertEquals(2048, modem.down[laptop.lowercase()])
+        assertEquals(1024, modem.up[laptop.lowercase()])
+    }
+
+    @Test fun unblockFailsWhenTheThrottleCannotBeRead() {
+        login()
+        client.blockMac(laptop)
+        modem.rateUnreadable = true
+        assertFalse(client.unblockMac(laptop).ok)
+    }
+
+    @Test fun blockWithoutAFreeThrottleSlotIsPartial() {
+        login()
+        for (i in 1..5) client.setSpeedLimitMac("AA:BB:CC:01:00:0$i", 1024, 1024)
+        val r = client.blockMac(laptop)
+        assertTrue(r.ok && r.partial)
+    }
+
+    @Test fun repeatedMacIsListedOnce() {
+        login()
+        modem.extraDevices = listOf(modem.dev("Copy", "", laptop, "192.168.100.99", "5G"))
+        assertEquals(3, client.getDevices().size)
+    }
+
+    @Test fun rebootThatWasNeverSentIsAFailure() {
+        login()
+        modem.stop()
+        val r = client.reboot()
+        assertFalse(r.message, r.ok)
+    }
+
+    @Test fun failedLogoutKeepsTheLogin() {
+        login()
+        modem.stop()
+        assertFalse(client.logout())
+        assertTrue(client.loggedIn)
     }
 
     @Test fun afterLogoutTheModemRefusesCommands() {

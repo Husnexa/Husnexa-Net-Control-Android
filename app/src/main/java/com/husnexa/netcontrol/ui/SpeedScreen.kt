@@ -29,6 +29,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.husnexa.netcontrol.MainViewModel
 import com.husnexa.netcontrol.net.SpeedMonitor
 import com.husnexa.netcontrol.net.SpeedSample
@@ -41,10 +43,13 @@ fun SpeedScreen(vm: MainViewModel) {
         SpeedMonitor.acquire()
         onDispose { SpeedMonitor.release() }
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            vm.pingOnce()
-            delay(3000)
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { // no pings while the app is in the background
+            while (true) {
+                vm.pingOnce()
+                delay(3000)
+            }
         }
     }
     val st by SpeedMonitor.state.collectAsState()

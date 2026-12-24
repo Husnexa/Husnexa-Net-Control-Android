@@ -9,7 +9,7 @@ import org.json.JSONObject
 data class DeviceConfig(val nickname: String = "", val trust: String = "")
 
 /**
- * Everything the app remembers, in one small preferences file. The router password is never saved.
+ * Everything the app remembers, in one small preferences file. The router password is not in it (see SavedPassword).
  * Same data as the desktop app: theme, every MAC seen under a device name, router names, nicknames and trust flags.
  */
 class Store(context: Context) {
@@ -61,6 +61,21 @@ class Store(context: Context) {
         val o = JSONObject()
         map.forEach { (k, v) -> o.put(k, JSONArray(v)) }
         prefs.edit().putString("knownMacs", o.toString()).apply()
+    }
+
+    // ---- speed limit a device had before it was blocked (MAC -> down, up in Kbps) ----
+
+    fun limitsBeforeBlock(): MutableMap<String, Pair<Int, Int>> {
+        val out = LinkedHashMap<String, Pair<Int, Int>>()
+        val o = readObj("limitsBeforeBlock")
+        for (k in o.keys()) o.optJSONArray(k)?.let { out[k] = it.optInt(0) to it.optInt(1) }
+        return out
+    }
+
+    fun saveLimitsBeforeBlock(map: Map<String, Pair<Int, Int>>) {
+        val o = JSONObject()
+        map.forEach { (k, v) -> o.put(k, JSONArray(listOf(v.first, v.second))) }
+        prefs.edit().putString("limitsBeforeBlock", o.toString()).apply()
     }
 
     // ---- MAC -> the name the router shows ----

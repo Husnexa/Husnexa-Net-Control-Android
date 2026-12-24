@@ -1,6 +1,8 @@
 package com.husnexa.netcontrol.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -163,7 +165,7 @@ fun ParentalPanel(vm: MainViewModel) {
             onDismissRequest = { addDeviceTo = null },
             title = { Text("Add a device to ${s.name}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (choices.isEmpty()) Text("Every connected device is already in a schedule.")
                     choices.forEach { d ->
                         TextButton(
@@ -211,7 +213,7 @@ private fun NewScheduleDialog(taken: List<String>, onApply: (String) -> Unit, on
         onDismissRequest = onDismiss,
         title = { Text("New schedule") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Give it a short name such as Kids. You add the allowed times and the devices next.")
                 OutlinedTextField(
                     value = name, onValueChange = { name = it.take(30) }, singleLine = true, label = { Text("Name") },
@@ -238,7 +240,7 @@ private fun AddTimeDialog(schedule: String, onApply: (String, String, Set<Int>) 
         onDismissRequest = onDismiss,
         title = { Text("Internet time for $schedule") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Devices in this schedule get internet between these times (24-hour clock).")
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
