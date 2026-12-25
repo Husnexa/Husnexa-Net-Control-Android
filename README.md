@@ -89,6 +89,8 @@ to `gradlew.bat`. That file and the keystore are git-ignored and must never be c
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Net-Control-Android/issues).
 
+Website: **[husnexa.pk/apps/net-control-android](https://husnexa.pk/apps/net-control-android/)**
+
 ## License
 
 [MIT](LICENSE) © M.Husnan
