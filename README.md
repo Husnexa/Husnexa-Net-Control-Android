@@ -51,7 +51,7 @@ Direct link to the newest file:
 - **Devices** – network scan with names, MAC, vendor, nicknames and trust flags
 - **Speed** – live speed dial, graph and ping
 - **Apps** – data used per app (needs "usage access")
-- **Updates** – the app checks this repository's latest release; the file is downloaded, checked (address, size and
+- **Updates** – the app checks this repository's latest release and shows "Update available" over every page; the file is downloaded, checked (address, size and
   SHA-256) and handed to Android's installer.
 - **Share the app** – QR code and share link for the download.
 
