@@ -698,7 +698,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppStarted() {
         runAutoScan(autoScan)
         // the first check is made in init; look again when the app comes back after a long time in the background
-        if (lastUpdateCheck != 0L && android.os.SystemClock.elapsedRealtime() - lastUpdateCheck > UPDATE_CHECK_EVERY_MS &&
+        if (lastUpdateCheck != 0L && (lastCheckFailed || android.os.SystemClock.elapsedRealtime() - lastUpdateCheck > UPDATE_CHECK_EVERY_MS) &&
             updateState is UpdateState.Idle
         ) checkUpdate(silent = true)
     }
@@ -859,6 +859,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var confirmUpdate by mutableStateOf<Updater.Info?>(null)
 
     private var lastUpdateCheck = 0L
+    private var lastCheckFailed = false // no internet then: look again the next time the app is opened
 
     fun checkUpdate(silent: Boolean) {
         if (updateState is UpdateState.Checking || updateState is UpdateState.Downloading) return
@@ -868,6 +869,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val result = runCatching { Updater.check(BuildConfig.VERSION_NAME) }
             withContext(Dispatchers.Main) {
                 val info = result.getOrNull()
+                lastCheckFailed = result.isFailure
                 updateState = when {
                     info != null -> UpdateState.Available(info)
                     silent -> UpdateState.Idle

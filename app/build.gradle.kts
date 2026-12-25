@@ -23,8 +23,8 @@ android {
         targetSdk = 35
         // Release builds: keep versionName equal to the GitHub release tag without the "v", and raise versionCode every release.
         // (-PappVersion / -PappCode only exist to build a pretend newer version for testing the update flow.)
-        versionCode = (project.findProperty("appCode") as String?)?.toInt() ?: 3
-        versionName = (project.findProperty("appVersion") as String?) ?: "1.1.3"
+        versionCode = (project.findProperty("appCode") as String?)?.toInt() ?: 4
+        versionName = (project.findProperty("appVersion") as String?) ?: "1.1.4"
 
         // Where the in-app update looks. Only the "updatetest" build type (never shipped) points elsewhere.
         buildConfigField("String", "UPDATE_API_URL", "\"https://api.github.com/repos/Husnexa/Husnexa-Net-Control-Android/releases/latest\"")
