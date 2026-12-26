@@ -1,0 +1,11 @@
+# Security
+
+Please do not open a public issue for a security problem. Write to [support@husnexa.pk](mailto:support@husnexa.pk) and say
+how it can be repeated. You get an answer, and your name in the release notes if you like.
+
+Only the newest version gets fixes.
+
+- The modem password is sent only to your own modem. It is saved only when you tick **Remember password**, encrypted.
+- An update is only offered for installing when its SHA-256 matches the release.
+
+Please don't send your modem password, Wi-Fi password or MAC addresses with a report.

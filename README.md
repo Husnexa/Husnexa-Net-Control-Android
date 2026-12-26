@@ -1,7 +1,7 @@
 # Husnexa Net Control for Android
 
 Android app to see who is on your network and to control your FiberHome (StormFiber) modem from your phone. Built with
-Kotlin and Jetpack Compose. Crafted by M.Husnan.
+Kotlin and Jetpack Compose. Crafted by M. Husnan.
 
 The Windows version is a separate project: [Husnexa-Net-Control](https://github.com/Husnexa/Husnexa-Net-Control).
 
@@ -9,7 +9,7 @@ The Windows version is a separate project: [Husnexa-Net-Control](https://github.
 
 ## Download
 
-Get **`HusnexaNetControl.apk`** from the [latest release](../../releases/latest), open it on the phone and allow
+Get **`HusnexaNetControl.apk`** from the [latest release](https://github.com/Husnexa/Husnexa-Net-Control-Android/releases/latest), open it on the phone and allow
 "install unknown apps" for the app you opened it from (Android asks once). Android 8.0 or newer.
 The file is signed with the maintainer's own key (certificate name `M.Husnan`), not by Google Play.
 
@@ -93,4 +93,4 @@ Website: **[husnexa.pk/apps/net-control-android](https://husnexa.pk/apps/net-con
 
 ## License
 
-[MIT](LICENSE) © M.Husnan
+[MIT](LICENSE) © M. Husnan
